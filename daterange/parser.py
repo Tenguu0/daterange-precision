@@ -176,7 +176,58 @@ def _fmt_offset(seconds):
     return "%s%02d:%02d" % (sign, seconds // 3600, seconds % 3600 // 60)
 
 
-def _parse_end(text, whole, default):
+def _day_boundary(day, tz, label, fixed, whole, allow_skipped=False):
+    """First instant of a local calendar date in a zone.
+
+    Usually midnight, but some zones spring forward at midnight
+    (America/Santiago) so the date starts at 01:00, and one date in
+    history was skipped entirely (2011-12-30 in Pacific/Apia, which
+    jumped the date line). A skipped date is an error as a start, but
+    as a half-open range end it means the first instant after it.
+    An ambiguous midnight (fall-back at 00:00) starts at its first
+    occurrence. Returns (instant_micros, offset_seconds).
+    """
+    naive = datetime(day.year, day.month, day.day)
+    if fixed is not None:
+        return _to_micros(naive, fixed), fixed
+    candidates = []
+    for fold in (0, 1):
+        aware = naive.replace(tzinfo=tz, fold=fold)
+        back = aware.astimezone(timezone.utc).astimezone(tz)
+        if back.replace(tzinfo=None) == naive:
+            off = int(aware.utcoffset().total_seconds())
+            candidates.append((_to_micros(naive, off), off))
+    if candidates:
+        return min(candidates)
+    # Midnight is inside a forward jump: binary-search the transition
+    # instant, the first moment whose local date is >= the target date.
+    centre = _to_micros(naive, 0)
+    lo, hi = centre - 2 * DAY_MICROS, centre + 2 * DAY_MICROS
+
+    def local_date(micros):
+        dt = datetime(1, 1, 1, tzinfo=timezone.utc) + timedelta(
+            microseconds=micros)
+        return dt.astimezone(tz).date()
+
+    while hi - lo > MICROS:
+        mid = (lo + hi) // 2
+        if local_date(mid) >= day:
+            hi = mid
+        else:
+            lo = mid
+    at = (hi // MICROS) * MICROS
+    if local_date(at) > day and not allow_skipped:
+        raise ParseError(
+            "NONEXISTENT_TIME",
+            "the whole date %s was skipped in %s (in %r); "
+            "it never happened there" % (day.isoformat(), label, whole))
+    dt = datetime(1, 1, 1, tzinfo=timezone.utc) + timedelta(
+        microseconds=at)
+    off = int(dt.astimezone(tz).utcoffset().total_seconds())
+    return at, off
+
+
+def _parse_end(text, whole, default, role="start"):
     """Parse one endpoint. `default` is resolve_default_tz()'s tuple."""
     m = _ENDPOINT.match(text)
     if not m:
@@ -222,7 +273,12 @@ def _parse_end(text, whole, default):
         tz, label, fixed = None, tz_text, _offset_seconds(tz_text, whole)
 
     end = _End(the_date, has_time, tz, label, fixed)
-    if fixed is not None:
+    if not has_time:
+        # A date-only end means the first instant of that local date.
+        end.instant, end.offset_seconds = _day_boundary(
+            the_date, tz, label, fixed, whole,
+            allow_skipped=(role == "end"))
+    elif fixed is not None:
         end.instant = _to_micros(naive, fixed)
         end.offset_seconds = fixed
     else:
@@ -242,10 +298,8 @@ def _next_midnight(end, whole):
         # the offset in force (documented in the README).
         return end.instant + DAY_MICROS
     nxt = end.day + timedelta(days=1)
-    naive = datetime(nxt.year, nxt.month, nxt.day)
-    if end.fixed_offset is not None:
-        return _to_micros(naive, end.fixed_offset)
-    instant, _ = _local_instant(naive, end.tz, end.label, whole)
+    instant, _ = _day_boundary(nxt, end.tz, end.label, end.fixed_offset,
+                               whole, allow_skipped=True)
     return instant
 
 
@@ -416,7 +470,7 @@ def parse(text, default_tz="UTC"):
                 if start.day < date.max else start.day
         end = start
     else:
-        end = _parse_end(parts[1], text, default)
+        end = _parse_end(parts[1], text, default, role="end")
         end_instant, end_day = end.instant, end.day
 
     if end_instant < start.instant:
