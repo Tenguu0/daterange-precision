@@ -64,6 +64,17 @@ def _offset_seconds(text, whole):
     return total
 
 
+_KNOWN_ZONES = None
+
+
+def _known_zones():
+    """All IANA names, cached: listing them walks the tz database."""
+    global _KNOWN_ZONES
+    if _KNOWN_ZONES is None:
+        _KNOWN_ZONES = sorted(available_timezones())
+    return _KNOWN_ZONES
+
+
 def _zone(name, whole):
     """Resolve an IANA name, rejecting anything zoneinfo cannot name.
 
@@ -76,7 +87,7 @@ def _zone(name, whole):
         return ZoneInfo(name), name
     except (ZoneInfoNotFoundError, ValueError, KeyError):
         hint = difflib.get_close_matches(
-            name, sorted(available_timezones()), n=1, cutoff=0.6)
+            name, _known_zones(), n=1, cutoff=0.6)
         msg = "unknown time zone %r in %r (IANA names are case-sensitive)" \
             % (name, whole)
         if hint:
@@ -238,14 +249,42 @@ def _next_midnight(end, whole):
     return instant
 
 
+def _spans(masked, sep):
+    """(start, end) spans of the pieces when splitting masked on sep."""
+    spans, pos = [], 0
+    while True:
+        idx = masked.find(sep, pos)
+        if idx < 0:
+            spans.append((pos, len(masked)))
+            return spans
+        spans.append((pos, idx))
+        pos = idx + len(sep)
+
+
+def _split_on_matches(text, masked, pattern):
+    """Split text where pattern matches in the masked copy."""
+    parts, pos = [], 0
+    for m in pattern.finditer(masked):
+        parts.append(text[pos:m.start()])
+        pos = m.end()
+    parts.append(text[pos:])
+    return parts
+
+
 def _split(text, whole):
-    """Split a range into endpoint strings, or return [text] if single."""
-    if ".." in text:
-        parts = text.split("..")
-    elif _TO_SEP.search(text):
-        parts = _TO_SEP.split(text)
-    elif " - " in text:
-        parts = text.split(" - ")
+    """Split a range into endpoint strings, or return [text] if single.
+
+    Separators inside [zone brackets] do not count: the ".." in a
+    hostile zone name like [../../etc/passwd] is part of that name
+    (and then rejected as an unknown zone), not a range separator.
+    """
+    masked = re.sub(r"\[[^\]]*\]", lambda m: " " * len(m.group()), text)
+    if ".." in masked:
+        parts = [text[i:j] for i, j in _spans(masked, "..")]
+    elif _TO_SEP.search(masked):
+        parts = _split_on_matches(text, masked, _TO_SEP)
+    elif " - " in masked:
+        parts = [text[i:j] for i, j in _spans(masked, " - ")]
     else:
         return [text]
     if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
